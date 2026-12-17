@@ -12,6 +12,88 @@
 
 namespace wfc::deko {
 
+// Optional menu verification. One full scissor per frame keeps readback bounded.
+class MenuProbe {
+ public:
+  void Observe(uint64_t frame, uint64_t hash, uint32_t spec, uint32_t variant, uint32_t low, uint32_t high) {
+    if (hash != 0x65E75EE8C41ECFD9ull && hash != 0x6A46AACB642DC6C8ull && hash != 0xB256C39C847D0B5Cull &&
+        hash != 0x2402D4A7AB672005ull && hash != 0x9445E84418EBA139ull) return;
+    for (auto& s : seen_) {
+      if (!s.hash) {
+        s = {hash, spec, variant, low, high};
+        REXLOG_INFO("WFC menu material frame {} PS {:016X} spec {:08X} variant {:08X} masks {:08X}/{:08X}",
+                    frame, hash, spec, variant, low, high);
+        return;
+      }
+      if (s.hash == hash && s.spec == spec && s.variant == variant && s.low == low && s.high == high) return;
+    }
+  }
+
+  bool Wants(uint64_t frame, uint64_t guest) {
+    constexpr uint64_t motion = 0xD1C441B5C4D75087ull, composite = 0xF44F44E979D7DCEBull;
+    if (start_ == UINT64_MAX && guest == motion) start_ = frame;
+    if (frame < start_ || start_ == UINT64_MAX) return false;
+    const auto age = frame - start_;
+    return (age == 80 && guest == 0xD4CD0BCE46E888B1ull) ||
+           (age == 90 && guest == motion) || (age == 91 && guest == composite);
+  }
+
+  template <typename Draw>
+  bool Compare(rex::deko3d::Nucleo& gpu, uint64_t hash, const DkImage& image, DkImageFormat format,
+               uint32_t width, uint32_t height, const DkScissor& area, Draw draw) {
+    if (pending_ || area.x || area.y || area.width != kWidth || area.height != kHeight ||
+        width < kWidth || height < kHeight ||
+        (format != DkImageFormat_RGBA16_Float && format != DkImageFormat_RGB10A2_Unorm &&
+         format != DkImageFormat_RGBA8_Unorm)) return false;
+    if (!buffer_) buffer_ = gpu.CrearBloqueLectura(kBytes, "WFC menu verification");
+    if (!buffer_) return false;
+    stride_ = format == DkImageFormat_RGBA16_Float ? 8 : 4;
+    dkMemBlockFlushCpuCache(buffer_, 0, kBytes);
+    DkImageView view;
+    dkImageViewDefaults(&view, &image);
+    const auto cmd = gpu.comandos();
+    const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
+    // Capture the incoming color too. A matching pair on fully occluded
+    // geometry would give no evidence about the material.
+    for (uint32_t i = 0; i < 3; ++i) {
+      if (i) draw(i == 1);  // Leave the selected shader bound and its output in the target.
+      dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+      const DkCopyBuf out{dkMemBlockGetGpuAddr(buffer_) + i * kPixels * stride_, kWidth * stride_, kPixels * stride_};
+      dkCmdBufCopyImageToBuffer(cmd, &view, &rect, &out, 0);
+      dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    }
+    pending_ = hash;
+    return true;
+  }
+
+  void Report(rex::deko3d::Nucleo& gpu, uint64_t frame) {
+    if (!pending_) return;
+    gpu.EsperarGpu();
+    dkMemBlockFlushCpuCache(buffer_, 0, kBytes);
+    const auto* before = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(buffer_));
+    const auto* original = before + kPixels * stride_;
+    const auto* selected = original + kPixels * stride_;
+    uint32_t changed = 0, touched = 0;
+    for (uint32_t off = 0; off < kPixels * stride_; off += stride_) {
+      touched += std::memcmp(before + off, original + off, stride_) != 0;
+      changed += std::memcmp(original + off, selected + off, stride_) != 0;
+    }
+    REXLOG_INFO("WFC menu verification frame {} PS {:016X}: {}/{} pixels differ, original changed {}",
+                frame, pending_, changed, kPixels, touched);
+    pending_ = 0;
+  }
+
+ private:
+  struct State { uint64_t hash; uint32_t spec, variant, low, high; };
+  std::array<State, 64> seen_{};
+  static constexpr uint32_t kWidth = 1040, kHeight = 592, kPixels = kWidth * kHeight;
+  static constexpr uint32_t kBytes = (kPixels * 24 + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1);
+  static_assert(kBytes % DK_MEMBLOCK_ALIGNMENT == 0);
+  DkMemBlock buffer_ = nullptr;
+  uint64_t start_ = UINT64_MAX, pending_ = 0;
+  uint32_t stride_ = 0;
+};
+
 // Read the same small region before and after a 1:1 resolve. Read two
 // additional regions so that a black center pixel alone is inconclusive.
 class FrameProbe {
@@ -131,7 +213,16 @@ class FrameProbe {
   }
 
  private:
-  static bool IsProbeFrame(uint64_t frame) { return frame != 0 && frame % 120 == 0; }
+  // Reporting these probes drains the GPU queue. Keep the normal per-job
+  // timestamps and presentation statistics independent of this diagnostic.
+  static constexpr bool IsProbeFrame(uint64_t frame) {
+#ifdef WFC_GPU_DIAGNOSTICS
+    return frame != 0 && frame % 120 == 0;
+#else
+    (void)frame;
+    return false;
+#endif
+  }
 
   DkMemBlock EnsureBuffer(rex::deko3d::Nucleo& gpu) {
     if (!buffer_) {

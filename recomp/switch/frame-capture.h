@@ -19,19 +19,27 @@ namespace wfc::deko {
 class FrameCapture {
  public:
   enum class Stage : uint32_t {
-    kHdr, kScene, kComposite, kFront, kLightMask, kLightSource, kMaskDepth, kLightInitial, kShadowAtlas
+    kHdr, kScene, kComposite, kFront, kLightMask, kLightSource, kMaskDepth, kLightInitial, kShadowAtlas,
+    kPrepassDepth, kMotionDepth, kMotionVectors, kMotionOutput, kDofBlurInput
   };
   using DrawState = std::array<uint32_t, 11>;
 
+  void ObserveIntro(uint64_t frame) {
+    if (intro_frame_ == UINT64_MAX) {
+      intro_frame_ = frame;
+      REXLOG_INFO("WFC frame {} observed the first Autobot intro HDR draw", frame);
+    }
+  }
+
   bool Begin(uint64_t frame) {
-    if (sequence_ == kMaxFrames || frame < next_frame_) {
+    if (sequence_ == kIntroOffsets.size() || intro_frame_ == UINT64_MAX ||
+        frame < intro_frame_ + kIntroOffsets[sequence_]) {
       return false;
     }
     frame_ = frame;
     ++sequence_;
-    // Leave time to reach a gameplay repro after the four early comparison frames.
-    next_frame_ = frame + (sequence_ == kMaxFrames - 1 ? 960 : 360);
     trace_count_ = 0;
+    postprocess_trace_count_ = 0;
     draw_state_count_ = 0;
     return true;
   }
@@ -46,6 +54,14 @@ class FrameCapture {
     return true;
   }
 
+  bool TracePostprocess() {
+    if (postprocess_trace_count_ == 6) {
+      return false;
+    }
+    ++postprocess_trace_count_;
+    return true;
+  }
+
   bool TraceDraw(const DrawState& state) {
     const auto end = draw_states_.begin() + draw_state_count_;
     if (end == draw_states_.end() || std::find(draw_states_.begin(), end, state) != end) {
@@ -57,7 +73,7 @@ class FrameCapture {
 
   static bool Supports(DkImageFormat format) {
     return format == DkImageFormat_RGBA8_Unorm || format == DkImageFormat_RGB10A2_Unorm ||
-           format == DkImageFormat_RGBA16_Float;
+           format == DkImageFormat_RGBA16_Float || format == DkImageFormat_RG16_Unorm;
   }
 
   void Record(rex::deko3d::Nucleo& gpu, Stage stage, const DkImage& image, DkImageFormat format,
@@ -69,7 +85,8 @@ class FrameCapture {
     const bool floating = format == DkImageFormat_RGBA16_Float;
     const uint32_t row_bytes = width * (floating ? 8 : 4);
     const uint32_t bytes = row_bytes * height;
-    if (bytes > kBufferBytes - used_) {
+    const uint32_t aligned_bytes = (bytes + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1);
+    if (aligned_bytes > kBufferBytes - used_) {
       return;
     }
     if (!buffer_) {
@@ -89,7 +106,7 @@ class FrameCapture {
     dkCmdBufCopyImageToBuffer(cmd, &view, &rect, &output, 0);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     sample = {offset, width, height, row_bytes, format, swap_rb};
-    used_ += (bytes + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1);
+    used_ += aligned_bytes;
   }
 
   void Save(rex::deko3d::Nucleo& gpu, uint64_t frame) {
@@ -134,19 +151,33 @@ class FrameCapture {
       } else {
         REXLOG_WARN("WFC frame {} could not save {}", frame, path.filename().string());
       }
+      if (sample.format == DkImageFormat_RGBA16_Float &&
+          (slot == uint32_t(Stage::kDofBlurInput) || slot == uint32_t(Stage::kMotionDepth) ||
+           slot == uint32_t(Stage::kPrepassDepth))) {
+        auto raw_path = path;
+        raw_path.replace_extension("rgba16f");
+        std::ofstream raw(raw_path, std::ios::binary);
+        raw.write(reinterpret_cast<const char*>(data + sample.offset), sample.row_bytes * sample.height);
+        raw.close();
+        if (!raw) {
+          REXLOG_WARN("WFC frame {} could not save {}", frame, raw_path.filename().string());
+        }
+      }
     }
     samples_ = {};
     used_ = 0;
   }
 
  private:
-  static constexpr uint32_t kMaxFrames = 5;
+  // Cover the city fly-through and the subsequent view through the lift windows.
+  static constexpr std::array<uint32_t, 8> kIntroOffsets{16, 44, 72, 100, 128, 164, 236, 360};
   static constexpr uint32_t kWidth = 1280;
   static constexpr uint32_t kHeight = 720;
-  static constexpr uint32_t kBufferBytes = kWidth * kHeight * 24;
+  static constexpr uint32_t kBufferBytes = 28 * 1024 * 1024;
   static_assert(kBufferBytes % DK_MEMBLOCK_ALIGNMENT == 0);
   static constexpr std::array kStages{
-      "hdr", "scene", "input", "front", "light-mask", "light-source", "mask-depth", "light-initial", "shadow-atlas"};
+      "hdr", "scene", "input", "front", "light-mask", "light-source", "mask-depth", "light-initial", "shadow-atlas",
+      "prepass-depth", "motion-depth", "motion-vectors", "motion-output", "dof-blur-input"};
 
   static uint8_t PreviewComponent(const uint8_t* pixel, DkImageFormat format, uint32_t component) {
     if (format == DkImageFormat_RGBA16_Float) {
@@ -159,6 +190,9 @@ class FrameCapture {
       uint32_t packed;
       std::memcpy(&packed, pixel, sizeof(packed));
       return uint8_t(packed >> (component * 10 + 2));
+    }
+    if (format == DkImageFormat_RG16_Unorm) {
+      return component < 2 ? pixel[component * 2 + 1] : 0;
     }
     return pixel[component];
   }
@@ -190,9 +224,10 @@ class FrameCapture {
   std::array<Sample, kStages.size()> samples_{};
   DkMemBlock buffer_ = nullptr;
   uint64_t frame_ = UINT64_MAX;
-  uint64_t next_frame_ = 0;
+  uint64_t intro_frame_ = UINT64_MAX;
   uint32_t used_ = 0;
   uint32_t trace_count_ = 0;
+  uint32_t postprocess_trace_count_ = 0;
   std::array<DrawState, 16> draw_states_{};
   uint32_t draw_state_count_ = 0;
   uint32_t sequence_ = 0;

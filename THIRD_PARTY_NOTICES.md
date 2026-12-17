@@ -10,6 +10,12 @@ The project's own source is available under GPL-3.0-only; see [LICENSE](LICENSE)
 
 Shader preparation invokes the external `ds_hlsl` tool and `shader_common.h` from the pinned [gears2-nx](https://github.com/VasilkovND/gears2-nx/tree/c202b045cce00c96b040b095eb8e5250c7c83b59) reference, as well as DXC and UAM. The gears2-nx notices identify its XenosRecomp translator changes as MIT-licensed; see its [third-party notices](reference-docs/gears2-nx/THIRD_PARTY_NOTICES.md). These tools and their dependencies are not included in this repository. Other build dependencies include devkitA64, libnx, deko3d, FFmpeg and libmspack; refer to the versions actually used and their accompanying licenses.
 
+The Switch overlay adapts shader-side vertex fetch bindings from ds2-nx
+and VasilkovND's [gears2-nx SDK patch 0002](https://github.com/VasilkovND/gears2-nx/blob/c202b045cce00c96b040b095eb8e5250c7c83b59/gow2/sdk-patches/0002-deko-formats.patch).
+The upstream project licenses these SDK changes under BSD-3-Clause.
+Local shader extraction also uses the separately installed LZO2 and xxHash
+libraries. See their licenses for redistribution terms.
+
 ## Reference documents
 
 The documents under [reference-docs](reference-docs/README.md), other than the index, are snapshots of third-party projects. Each snapshot retains its own license, notices and source information. The root project license does not replace those terms.

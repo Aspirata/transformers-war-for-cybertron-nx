@@ -1,8 +1,75 @@
 # Extend the pinned SDK's existing render target and resolve paths.
 set(deko_targets "${REXSDK_DIR}/src/x360/deko/destinos.cpp")
 wfc_overlay_sdk_file("${deko_targets}" "${wfc_sdk_overlay}/destinos.cpp"
+    [=[  const auto us = [&](uint32_t e) { return dibujos ? double(ns_etapas_]=]
+    [=[#ifdef WFC_RENDER_TRACE
+  const auto us = [&](uint32_t e) { return dibujos ? double(ns_etapas_]=]
+    [=[sm_diferencias_, us(0), us(1), us(2), us(3), us(4), us(5));]=]
+    [=[sm_diferencias_, us(0), us(1), us(2), us(3), us(4), us(5));
+#endif]=]
+    "REXCVAR_DEFINE_INT32(nfsmw_dk_perfil_gpu_s, 20,"
+    "REXCVAR_DEFINE_INT32(nfsmw_dk_perfil_gpu_s, ${wfc_profile_seconds},"
     "#include <rex/x360/deko/destinos.h>"
-    "#include <rex/x360/deko/destinos.h>\n#include \"src/deko-color.h\""
+    "#include <rex/x360/deko/destinos.h>\n#include \"src/deko-color.h\"\n#include <utility>"
+    [=[  nucleo_.EmpezarTrabajo(++trabajo_);]=]
+    [=[  nucleo_.EmpezarTrabajo(++trabajo_);
+  wfc_work_first_draw_ = dibujados_;
+  wfc_work_hdr_draws_ = 0;]=]
+    [=[#include <thread>]=]
+    [=[#include <thread>
+#include "feed-trace.h"]=]
+    [=[  nucleo_.TerminarTrabajo();]=]
+    [=[  if (!wfc_glyph_atlases_.empty()) WfcFinishGlyphAtlases();
+#ifdef WFC_RENDER_TRACE
+  wfc::feed::closing_work = trabajo_;
+#endif
+  nucleo_.TerminarTrabajo();
+#ifdef WFC_RENDER_TRACE
+  wfc::feed::closing_work = 0;
+#endif]=]
+    [=[  marca_fin_previa_ = previa;]=]
+    [=[  // This report was recorded in the previous use of the same fenced slot.
+  if (trabajo_ > kRanuras) {
+    wfc::feed::Mark(wfc::feed::Gpu, trabajo_ - kRanuras, inicio, previa);
+  }
+  marca_fin_previa_ = previa;]=]
+    [=[RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uint32_t alto, uint32_t formato,
+                                              bool intercambio_rb, bool profundidad) {]=]
+    [=[RenderDk::Resuelta* RenderDk::ObtenerResuelta(uint32_t base, uint32_t ancho, uint32_t alto, uint32_t formato,
+                                              bool intercambio_rb, bool profundidad, bool overwrite_all) {]=]
+    [=[    DestruirImagen(r.imagen);
+    resueltas_.erase(it);
+    SombraMinimoResueltaEscrita(base);
+  }
+  Resuelta r;]=]
+    [=[    const int slot = wfc::deko::ResolveReuseSlot(base, r.imagen.ancho, r.imagen.alto, r.formato_guest);
+    if (slot >= 0 && !r.imagen.profundidad) {
+      auto& spare = wfc_resolve_spares_[slot];
+      DestruirImagen(spare);
+      spare = std::exchange(r.imagen, ImagenDk{});
+    } else {
+      DestruirImagen(r.imagen);
+    }
+    resueltas_.erase(it);
+    SombraMinimoResueltaEscrita(base);
+  }
+  if (overwrite_all && !profundidad) {
+    if (const int slot = wfc::deko::ResolveReuseSlot(base, ancho, alto, formato); slot >= 0) {
+      auto& spare = wfc_resolve_spares_[slot];
+      if (spare.viva) {
+        // Only the new resolve is visible at the guest address. The same GPU queue and copy barriers
+        // order its full overwrite after the draws that sampled this image on its preceding use.
+        Resuelta cached;
+        cached.imagen = std::exchange(spare, ImagenDk{});
+        cached.imagen.version = 0;
+        cached.imagen.intercambio_rb = intercambio_rb;
+        cached.formato_guest = formato;
+        ++generacion_texturas_;
+        return &resueltas_.emplace(base, std::move(cached)).first->second;
+      }
+    }
+  }
+  Resuelta r;]=]
     [=[void RenderDk::PrepararDestino(ImagenDk& imagen) {
   AsegurarTrabajo();
   MarcarGpu(kGpuBorrados);
@@ -72,7 +139,116 @@ wfc_overlay_sdk_file("${deko_targets}" "${wfc_sdk_overlay}/destinos.cpp"
   }
   SombraMinimoAntesDeBorrar(*profundidad);]=]
     [=[bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swap, uint32_t ancho, uint32_t alto) {]=]
-    [=[void RenderDk::WfcMergeLateSceneDepth() {
+    [=[void RenderDk::WfcCancelOcclusionWrite(uint32_t address) {
+  const auto it = wfc_query_destinations_.find(address);
+  if (it != wfc_query_destinations_.end()) {
+    wfc_queries_[it->second].address = UINT32_MAX;
+    wfc_query_destinations_.erase(it);
+  }
+}
+
+void RenderDk::WfcBeginOcclusion(uint32_t address) {
+  WfcCancelOcclusionWrite(address);
+  if (address >= 32) {
+    WfcCancelOcclusionWrite(address - 32);
+  }
+  wfc_active_query_address_ = UINT32_MAX;
+  if (wfc_query_count_ == kWfcQueryCapacity) {
+    WfcPollOcclusion(false);
+    if (wfc_query_count_ == kWfcQueryCapacity) {
+      return;
+    }
+  }
+  if (!wfc_query_reports_) {
+    wfc_query_reports_ = nucleo_.CrearBloqueLectura(kWfcQueryCapacity * kWfcQueryBytes, "WFC visibility queries");
+  }
+  AsegurarTrabajo();
+  EmitirCieloPendiente();
+  const uint32_t slot = (wfc_query_head_ + wfc_query_count_) % kWfcQueryCapacity;
+  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_SamplesPassed,
+                        dkMemBlockGetGpuAddr(wfc_query_reports_) + slot * kWfcQueryBytes);
+  wfc_active_query_address_ = address;
+  wfc_query_begin_draw_ = dibujados_;
+}
+
+bool RenderDk::WfcEndOcclusion(uint32_t address) {
+  const uint32_t begin = wfc_active_query_address_;
+  wfc_active_query_address_ = UINT32_MAX;
+  WfcCancelOcclusionWrite(address);
+  if (!wfc::deko::IsOcclusionQueryPair(begin, address) || wfc_query_begin_draw_ == dibujados_) {
+    return false;
+  }
+  AsegurarTrabajo();
+  EmitirCieloPendiente();
+  const uint32_t slot = (wfc_query_head_ + wfc_query_count_) % kWfcQueryCapacity;
+  dkCmdBufReportCounter(nucleo_.comandos(), DkCounter_SamplesPassed,
+                        dkMemBlockGetGpuAddr(wfc_query_reports_) + slot * kWfcQueryBytes + kWfcQueryReportBytes);
+  wfc_queries_[slot] = {trabajo_, address};
+  wfc_query_destinations_.emplace(address, slot);
+  ++wfc_query_count_;
+  return true;
+}
+
+void RenderDk::WfcPollOcclusion(bool submit) {
+  if (!wfc_query_count_) {
+    return;
+  }
+  if (submit && nucleo_.TrabajoAbierto() &&
+      wfc_queries_[(wfc_query_head_ + wfc_query_count_ - 1) % kWfcQueryCapacity].work == trabajo_) {
+    CerrarTrabajo();
+  }
+  const auto* reports = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(wfc_query_reports_));
+  while (wfc_query_count_) {
+    const uint64_t work = wfc_queries_[wfc_query_head_].work;
+    if ((nucleo_.TrabajoAbierto() && work == trabajo_) || !nucleo_.TrabajoTerminado(work)) {
+      break;
+    }
+    uint32_t ready = 1;
+    while (ready < wfc_query_count_ && wfc_queries_[(wfc_query_head_ + ready) % kWfcQueryCapacity].work == work) {
+      ++ready;
+    }
+    // The completed work owns this entire run of reports. Flush at most two
+    // ranges across a ring wrap, with the fence checked before either flush.
+    const uint32_t contiguous = std::min(ready, kWfcQueryCapacity - wfc_query_head_);
+    dkMemBlockFlushCpuCache(wfc_query_reports_, wfc_query_head_ * kWfcQueryBytes, contiguous * kWfcQueryBytes);
+    ++wfc_occlusion_results_[3];
+    if (ready > contiguous) {
+      dkMemBlockFlushCpuCache(wfc_query_reports_, 0, (ready - contiguous) * kWfcQueryBytes);
+      ++wfc_occlusion_results_[3];
+    }
+    for (; ready; --ready) {
+      const auto entry = wfc_queries_[wfc_query_head_];
+      const uint32_t offset = wfc_query_head_ * kWfcQueryBytes;
+      wfc_query_head_ = (wfc_query_head_ + 1) % kWfcQueryCapacity;
+      --wfc_query_count_;
+      if (entry.address == UINT32_MAX) {
+        continue;
+      }
+      wfc_query_destinations_.erase(entry.address);
+      auto* guest = memoria_->TranslatePhysical<rex::graphics::xenos::xe_gpu_depth_sample_counts*>(entry.address);
+      if (!wfc::deko::IsOcclusionPending(*guest)) {
+        continue;
+      }
+      uint32_t begin, end;
+      std::memcpy(&begin, reports + offset, sizeof(begin));
+      std::memcpy(&end, reports + offset + kWfcQueryReportBytes, sizeof(end));
+      const uint32_t count = end - begin;
+      guest->Total_A = count;
+      guest->Total_B = 0;
+      guest->StencilFail_A = 0;
+      guest->StencilFail_B = 0;
+      // Publish each pair together so the guest cannot observe one cleared completion marker.
+      auto* fields = reinterpret_cast<uint8_t*>(guest);
+      __atomic_store_n(reinterpret_cast<uint64_t*>(fields + 8), 0, __ATOMIC_RELEASE);
+      __atomic_store_n(reinterpret_cast<uint64_t*>(fields + 16), uint64_t(count), __ATOMIC_RELEASE);
+      ++wfc_occlusion_results_[0];
+      wfc_occlusion_results_[1] += count == 0;
+      wfc_occlusion_results_[2] = count;
+    }
+  }
+}
+
+void RenderDk::WfcMergeLateSceneDepth() {
   // Run 027 resolves the 1x prepass before the 2x scene, then samples that depth in DOF.
   if (wfc_scene_depth_prepass_frame_ != fotograma_ || wfc_scene_depth_frames_[1] != fotograma_ ||
       wfc_scene_depth_merged_frame_ == fotograma_) {
@@ -87,16 +263,52 @@ wfc_overlay_sdk_file("${deko_targets}" "${wfc_sdk_overlay}/destinos.cpp"
     return;
   }
   const auto* late = DestinoProfundidad(0, uint32_t(xenos::DepthRenderTargetFormat::kD24FS8), 1040, 1);
-  if (!late || late->contenido_invalido || late->borrado_pendiente || late->serie == resolved.serie ||
-      !Copiar3D(*late, 0, 0, resolved.ancho, resolved.alto, resolved, 0, 0, 0, 0, 0, true)) {
+  if (!late || late->contenido_invalido || late->borrado_pendiente || late->serie == resolved.serie) {
+    return;
+  }
+  const bool capture_depth = wfc_frame_capture_.Active(fotograma_);
+  if (capture_depth) {
+    WfcCaptureDepth(resolved, wfc::deko::FrameCapture::Stage::kPrepassDepth,
+                    520, 296, resolved.ancho, resolved.alto);
+  }
+  if (!Copiar3D(*late, 0, 0, resolved.ancho, resolved.alto, resolved, 0, 0, 0, 0, 0, true)) {
     return;
   }
   ++resolved.version;
+  if (capture_depth) {
+    WfcCaptureDepth(resolved, wfc::deko::FrameCapture::Stage::kMotionDepth,
+                    520, 296, resolved.ancho, resolved.alto);
+  }
   wfc_scene_depth_merged_frame_ = fotograma_;
   if (!wfc_reported_late_scene_depth_ || wfc_frame_capture_.Active(fotograma_)) {
     wfc_reported_late_scene_depth_ = true;
     REXLOG_INFO("WFC frame {} merged late reverse-Z depth into scene resolve 189DD000, version {}",
                 fotograma_, resolved.version);
+  }
+}
+
+void RenderDk::WfcPopulatePostHdrDepth() {
+  const auto it = resueltas_.find(0x189DD000);
+  if (it == resueltas_.end() || !it->second.escrita || it->second.formato_guest != 23) {
+    return;
+  }
+  const ImagenDk& merged = it->second.imagen;
+  auto* depth = DestinoProfundidad(0, uint32_t(xenos::DepthRenderTargetFormat::kD24FS8), 1040, 0);
+  if (merged.ancho != 1040 || merged.alto != 592 || !merged.profundidad ||
+      !depth || depth->serie == merged.serie || depth->ancho < 1040 || depth->alto < 592 ||
+      depth->contenido_invalido || depth->borrado_pendiente) {
+    return;
+  }
+  // The 1x color pass tests the depth attachment, independently of the resolved texture.
+  // Keep the nearer reverse-Z sample and leave the attachment stencil untouched.
+  if (!Copiar3D(merged, 0, 0, 1040, 592, *depth, 0, 0, 0, 0, 0, true)) {
+    return;
+  }
+  ++depth->version;
+  borrado_previo_.erase(depth->serie);
+  wfc_post_hdr_depth_frame_ = fotograma_;
+  if (wfc_frame_capture_.Active(fotograma_)) {
+    REXLOG_INFO("WFC frame {} propagated merged depth to the 1x post-HDR attachment", fotograma_);
   }
 }
 
@@ -232,19 +444,36 @@ void RenderDk::WfcCaptureLightMask(const uint32_t* registers) {
                             image.ancho, image.alto, image.intercambio_rb);
 }
 
-void RenderDk::WfcCaptureShaderInputs(const uint32_t* registers, const EntradaShader& shader) {
+void RenderDk::WfcCaptureShaderInputs(const uint32_t* registers, const EntradaShader& shader,
+                                      uint64_t vs) {
   using Capture = wfc::deko::FrameCapture;
   namespace gr = rex::graphics;
   const bool composite = shader.huella == 0x78D7485B6D8AC825ull;
-  const bool scene = shader.huella == 0xF44F44E979D7DCEBull;
-  if ((!scene && !composite) || !wfc_frame_capture_.Trace(fotograma_)) {
+  const bool scene = shader.huella == wfc::deko::kDofCompositeShader;
+  const bool motion = wfc::deko::IsSceneMotionBlurShader(shader.huella);
+  if ((!scene && !composite && !motion) || !wfc_frame_capture_.TracePostprocess()) {
     return;
   }
-  const char* pass = composite ? "composite" : "scene postprocess";
-  REXLOG_INFO("WFC frame {} {} SQ {:08X}/{:08X}, viewport {:08X}/{:08X}, scissor {:08X}/{:08X}",
+  const char* pass = motion ? "motion blur" : (composite ? "composite" : "scene postprocess");
+  REXLOG_INFO("WFC frame {} {} SQ {:08X}/{:08X}, viewport {:08X}/{:08X}, scissor {:08X}/{:08X}, PS {:016X}",
               fotograma_, pass, registers[gr::XE_GPU_REG_SQ_PROGRAM_CNTL], registers[gr::XE_GPU_REG_SQ_CONTEXT_MISC],
               registers[gr::XE_GPU_REG_PA_CL_VPORT_XSCALE], registers[gr::XE_GPU_REG_PA_CL_VPORT_YSCALE],
-              registers[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL], registers[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]);
+              registers[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL], registers[gr::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
+              shader.huella);
+  if (motion || scene) {
+    const auto* constants = registers + gr::XE_GPU_REG_SHADER_CONSTANT_256_X;
+    const auto c = [&](uint32_t reg, uint32_t component) {
+      return std::bit_cast<float>(constants[reg * 4 + component]);
+    };
+    if (motion) {
+      REXLOG_INFO("WFC frame {} motion blur radius {}, camera weight ({},{}), object weight ({},{}), "
+                  "radial falloff exponent {}", fotograma_, c(8, 0), c(9, 0), c(9, 1), c(10, 0), c(10, 1), c(11, 2));
+    } else {
+      REXLOG_INFO("WFC frame {} DOF VS {:016X}, inverse depth c2.zw ({},{}), focus c3 ({},{},{},{}), "
+                  "limits c4.xy ({},{}), blend constants c255.xyz ({},{},{})", fotograma_, vs, c(2, 2), c(2, 3),
+                  c(3, 0), c(3, 1), c(3, 2), c(3, 3), c(4, 0), c(4, 1), c(255, 0), c(255, 1), c(255, 2));
+    }
+  }
   if (composite) {
     const auto* constants = registers + gr::XE_GPU_REG_SHADER_CONSTANT_256_X;
     REXLOG_INFO("WFC frame {} composite weights c0.xy ({},{}), c4.xy ({},{}), edge threshold {}",
@@ -273,8 +502,21 @@ void RenderDk::WfcCaptureShaderInputs(const uint32_t* registers, const EntradaSh
     REXLOG_INFO("WFC frame {} {} slot {} base {:08X} fetch format {} {}x{} resolve format {} {}x{} version {}",
                 fotograma_, pass, sampler.registro, base, format, width, height,
                 it->second.formato_guest, image.ancho, image.alto, image.version);
-    // The postprocess also samples depth, a smaller blurred image and a 3D LUT.
-    if (composite || (!image.profundidad && width == 1040 && height == 592)) {
+    if (motion) {
+      REXLOG_INFO("WFC frame {} motion blur slot {} fetch words {:08X}/{:08X}/{:08X}/{:08X}/{:08X}/{:08X}",
+                  fotograma_, sampler.registro, fetch[0], fetch[1], fetch[2], fetch[3], fetch[4], fetch[5]);
+      if (sampler.registro == 2 && base == 0x17F5A000 && image.formato == DkImageFormat_RG16_Unorm) {
+        wfc_frame_capture_.Record(nucleo_, Capture::Stage::kMotionVectors, image.imagen, image.formato,
+                                  image.ancho, image.alto, false);
+      }
+    }
+    if (wfc::deko::IsDofResolveFetch(shader.huella, sampler.registro, fetch[1], fetch[2], fetch[5]) &&
+        it->second.formato_guest == uint32_t(wfc::deko::ResolveFormat::k_16_16_16_16_FLOAT)) {
+      wfc_frame_capture_.Record(nucleo_, Capture::Stage::kDofBlurInput, image.imagen, image.formato,
+                                image.ancho, image.alto, image.intercambio_rb);
+    }
+    if (composite || (!image.profundidad && width == 1040 && height == 592 &&
+                      (!motion || sampler.registro == 1))) {
       wfc_frame_capture_.Record(nucleo_, composite ? Capture::Stage::kComposite : Capture::Stage::kScene,
                                 image.imagen, image.formato, image.ancho, image.alto, image.intercambio_rb);
     }
@@ -310,10 +552,61 @@ bool RenderDk::Presentar(rex::ui::Presenter* presentador, const TexturaSwap& swa
     [=[  ++fotograma_;
   geometria_.NuevoFotograma(fotograma_);]=]
     [=[  wfc_frame_probe_.Report(nucleo_, fotograma_);
+#ifdef WFC_MENU_PROBE
+  wfc_menu_probe_.Report(nucleo_, fotograma_);
+#endif
   wfc_frame_capture_.Save(nucleo_, fotograma_);
   wfc_hdr_edge_trace_.Report(nucleo_, fotograma_);
   ++fotograma_;
-  geometria_.NuevoFotograma(fotograma_);]=]
+  const uint64_t geometry_start = deko::AhoraNs();
+  geometria_.NuevoFotograma(fotograma_);
+  const uint64_t geometry_ns = deko::AhoraNs() - geometry_start;
+  wfc_geometry_ns_ += geometry_ns;
+  wfc_geometry_peak_ns_ = std::max(wfc_geometry_peak_ns_, geometry_ns);]=]
+    [=[  ++fotograma_;]=]
+    [=[  ++fotograma_;
+  {
+    wfc_early_submits_this_frame_ = 0;
+    static uint64_t last_present = 0;
+    const uint64_t interval = last_present ? ahora - last_present : 0;
+    if (fotograma_ > 1 && fotograma_ % 128 == 1) {
+      REXLOG_INFO("WFC: geometry maintenance through frame {}: {:.3f} ms total, {:.3f} ms peak, "
+                  "{} entries, next interval {:.2f} ms, {} first uses deferred so far",
+                  fotograma_ - 1, double(wfc_geometry_ns_) / 1e6, double(wfc_geometry_peak_ns_) / 1e6,
+                  geometria_.entradas(), double(interval) / 1e6, geometria_.estadisticas().wfc_first_seen);
+      wfc_geometry_ns_ = wfc_geometry_peak_ns_ = 0;
+    }
+    last_present = ahora;
+#ifdef WFC_RENDER_TRACE
+    namespace feed = wfc::feed;
+    static uint64_t first = 0, next = 0, last_draws = 0, windows = 0;
+    const uint64_t draws = dibujados_ - last_draws;
+    last_draws = dibujados_;
+    if (!first && fotograma_ >= next && windows < 12 && draws >= 400 && interval >= 55000000) {
+      first = fotograma_;
+      ++windows;
+      feed::Begin();
+    }
+    if (first) {
+      feed::Mark(feed::Frame, fotograma_, draws, interval);
+      if (first == fotograma_ || fotograma_ == first + 12) {
+        const auto before = feed::Now();
+        const auto gpu = dkDeviceGetCurrentTimestamp(nucleo_.dispositivo());
+        feed::Mark(feed::Clock, before, gpu, feed::Now());
+      }
+      if (fotograma_ == first + 12) {
+        static const auto path = rex::filesystem::GetExecutableFolder() / "logs" /
+            ("wfc-feed-" + std::to_string(WFC_BUILD_ATTEMPT) + "-" + std::to_string(feed::Now()) + ".bin");
+        const bool ok = feed::Save(path, first);
+        REXLOG_INFO("WFC command trace frames {}-{}: {} events, {} dropped, saved {}",
+                    first, fotograma_, feed::count, feed::dropped, ok);
+        REXLOG_INFO("WFC: {} early GPU submissions through frame {}", wfc_early_submits_total_, fotograma_);
+        next = fotograma_ + 60;
+        first = 0;
+      }
+    }
+#endif
+  }]=]
     [=[  profundidad->borrado_z = float(reg.rb_depth_clear >> 8) / 16777215.0f;]=]
     [=[  const uint32_t depth_bits = reg.rb_depth_clear >> 8;
   const auto depth_format = rex::graphics::reg::RB_DEPTH_INFO{info}.depth_format;
@@ -501,10 +794,17 @@ constexpr const char* kFsCopiaProfundidad = R"(#version 460]=]
   }
   if (!CrearImagen(imagen, DkImageType_2D, DkImageFormat_RGBA8_Unorm, pitch, alto, 1, 1, flags, "destino de color")) {]=]
     [=[  uint32_t flags = DkImageFlags_UsageRender;
-  if (host_format == DkImageFormat_RGBA8_Unorm) {
+  const bool rgba8 = host_format == DkImageFormat_RGBA8_Unorm;
+  const bool main_hdr = host_format == DkImageFormat_RGBA16_Float &&
+                        wfc::deko::FrameProbe::IsSceneTarget(base, pitch, formato);
+  if (rgba8) {
     flags |= DkImageFlags_Usage2DEngine;
-    if (REXCVAR_GET(nfsmw_dk_compresion_color)) {
-      flags |= DkImageFlags_HwCompression;
+  }
+  if ((rgba8 || main_hdr) && REXCVAR_GET(nfsmw_dk_compresion_color)) {
+    // deko3d supports 64-bit color compression for RGBA16_Float.
+    flags |= DkImageFlags_HwCompression;
+    if (main_hdr) {
+      REXLOG_INFO("WFC: enabled hardware compression for HDR target {:03X}", base);
     }
   }
   if (!CrearImagen(imagen, DkImageType_2D, host_format, pitch, alto, 1, 1, flags, "destino de color")) {]=]
@@ -542,6 +842,27 @@ constexpr const char* kFsCopiaProfundidad = R"(#version 460]=]
     [=[      // The Xenos tiled offset uses the guest destination's texel size.]=]
     [=[                                                                                     pitch_destino, 2));]=]
     [=[                                                                                     pitch_destino, storage.bytes_per_pixel_log2));]=]
+    [=[      const uint32_t ancho_textura =
+          x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
+      resuelta = ObtenerResuelta(base & 0x1FFFFFFF, ancho_textura, alto_destino, formato_destino,]=]
+    [=[      const uint32_t padded_width =
+          x0 == 0 && ancho_resolve < pitch_destino && ancho_resolve + 32 > pitch_destino ? ancho_resolve : pitch_destino;
+      const uint32_t ancho_textura = x0 == 0 && y0 == 0 && x1 == 264 && y1 == 152
+          ? wfc::deko::DofResolveWidth(base_resuelta, info_color, pitch, formato_destino, padded_width, alto_destino)
+          : padded_width;
+      if (ancho_textura != padded_width && !wfc_reported_dof_resolve_width_) {
+        wfc_reported_dof_resolve_width_ = true;
+        REXLOG_INFO("WFC frame {} DOF resolve uses {}x{} for all blur passes (was {}x{})", fotograma_,
+                    ancho_textura, alto_destino, padded_width, alto_destino);
+      }
+      resuelta = ObtenerResuelta(base & 0x1FFFFFFF, ancho_textura, alto_destino, formato_destino,]=]
+    [=[      resuelta = ObtenerResuelta(base & 0x1FFFFFFF, ancho_textura, alto_destino, formato_destino,
+                                 (info_destino >> 24) & 0x1, false);]=]
+    [=[      const bool overwrite_all = dx == 0 && dy == 0 && x0 >= 0 && y0 >= 0 &&
+          uint32_t(x1) <= destino_render->ancho && uint32_t(y1) <= destino_render->alto &&
+          ancho_resolve >= ancho_textura && uint32_t(y1 - y0) >= alto_destino;
+      resuelta = ObtenerResuelta(base_resuelta, ancho_textura, alto_destino, formato_destino,
+                                 (info_destino >> 24) & 0x1, false, overwrite_all);]=]
     [=[      const bool frontal = frontal_perezoso && !frontal_apagado_ && base_resuelta == ultimo_frontal_ && !encoger &&]=]
     [=[      const bool typed_resolve = exp_bias || destino_render->formato != DkImageFormat_RGBA8_Unorm ||
                                  resuelta->imagen.formato != DkImageFormat_RGBA8_Unorm;
@@ -578,7 +899,7 @@ constexpr const char* kFsCopiaProfundidad = R"(#version 460]=]
             wfc_frame_capture_.Record(nucleo_, wfc::deko::FrameCapture::Stage::kHdr,
                                       destino_render->imagen, destino_render->formato, ancho, alto, false);
           }
-          if (pitch == 1040 && ancho >= 960 && wfc_frame_capture_.Trace(fotograma_)) {
+          if (pitch == 1040 && ancho >= 960 && wfc_frame_capture_.Active(fotograma_)) {
             REXLOG_INFO("WFC frame {} color resolve EDRAM {:03X} format {} ({},{}) {}x{} to "
                         "{:08X} format {} ({},{}) {}x{} exponent {} clear {}",
                         fotograma_, info_color & 0xFFF, formato_color, x0, y0, ancho, alto, base_resuelta,
@@ -587,10 +908,27 @@ constexpr const char* kFsCopiaProfundidad = R"(#version 460]=]
           }
           const bool source_7e3 = wfc::deko::CanonicalTarget(wfc::deko::RenderFormat(formato_color)) ==
                                   wfc::deko::RenderFormat::k_2_10_10_10_FLOAT;
+          if (wfc_frame_capture_.Active(fotograma_) && base_resuelta == wfc::deko::kDofResolveAddress &&
+              formato_destino == uint32_t(wfc::deko::ResolveFormat::k_16_16_16_16_FLOAT)) {
+            REXLOG_INFO("WFC frame {} DOF resolve v{}: EDRAM {:03X}, format {}, pitch {}, from {}x{}+{},{} to "
+                        "{}x{}+{},{} in {}x{}, exponent {}", fotograma_, resuelta->imagen.version + 1,
+                        info_color & 0xFFF, formato_color, pitch, pedido_ancho, pedido_alto, x0, y0,
+                        encoger ? cabe_ancho : ancho, encoger ? cabe_alto : alto, dx, dy,
+                        resuelta->imagen.ancho, resuelta->imagen.alto, exp_bias);
+          }
           if (!Copiar3D(*destino_render, uint32_t(x0), uint32_t(y0),
                         encoger ? cabe_ancho : ancho, encoger ? cabe_alto : alto, resuelta->imagen, dx, dy,
                         exp_bias, encoger ? pedido_ancho : 0, encoger ? pedido_alto : 0, false, source_7e3)) {
             return Rechazar(530, "WFC typed color resolve failed");
+          }
+          // Compare the same FP16 resolve scale on both sides of the motion draw.
+          if (wfc_motion_draw_frame_ == fotograma_ && wfc_frame_capture_.Active(fotograma_) &&
+              !encoger && x0 == 0 && y0 == 0 && dx == 0 && dy == 0 &&
+              ancho == 1040 && alto == 592 && base_resuelta == 0x18440000 &&
+              (info_color & 0xFFF) == 0x2D0 && formato_destino == 32 && source_7e3) {
+            wfc_frame_capture_.Record(nucleo_, wfc::deko::FrameCapture::Stage::kMotionOutput,
+                                      resuelta->imagen.imagen, resuelta->imagen.formato, ancho, alto,
+                                      resuelta->imagen.intercambio_rb);
           }
           if (scene_hdr && ancho == 1040 && alto == 592 && dx == 0 && dy == 0) {
             WfcMergeLateSceneDepth();

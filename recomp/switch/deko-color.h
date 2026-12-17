@@ -84,6 +84,89 @@ constexpr bool IsShadowStencilClear(uint64_t vs, uint32_t colors, uint32_t depth
   return vs == 0x1E6883FCCDE1F688ull && colors == 0 && depth_control == 0x00008701;
 }
 
+// Full-screen motion blur in the main menu and Autobot campaign of the verified WFC XEX.
+inline constexpr uint64_t kMenuMotionBlurShader = 0xD1C441B5C4D75087ull;
+inline constexpr uint64_t kCampaignMotionBlurShader = 0x3D121E0400A2C267ull;
+constexpr bool IsSceneMotionBlurShader(uint64_t ps) {
+  return ps == kMenuMotionBlurShader || ps == kCampaignMotionBlurShader;
+}
+
+constexpr uint64_t kDofCompositeShader = 0xF44F44E979D7DCEBull;
+constexpr uint32_t kDofResolveAddress = 0x18C50000;
+constexpr uint32_t kDofResolveSlot = 2;
+constexpr uint32_t kDofPaddedWidth = 264;
+constexpr uint32_t kDofFetchWidth = 262;
+constexpr uint32_t kDofFetchHeight = 150;
+
+// Run 067 alternates these exact post-process layouts at two guest addresses.
+constexpr int ResolveReuseSlot(uint32_t address, uint32_t width, uint32_t height, uint32_t format) {
+  if (address == kDofResolveAddress) {
+    if (width == kShadowMaskWidth && height == kShadowMaskHeight &&
+        format == uint32_t(ResolveFormat::k_8_8_8_8)) {
+      return 0;
+    }
+    if (width == kDofFetchWidth && height == kDofFetchHeight &&
+        format == uint32_t(ResolveFormat::k_16_16_16_16_FLOAT)) {
+      return 1;
+    }
+  }
+  if (address == 0x18440000 && width == 1040 && height == 592) {
+    if (format == uint32_t(ResolveFormat::k_2_10_10_10)) {
+      return 2;
+    }
+    if (format == uint32_t(ResolveFormat::k_16_16_16_16_FLOAT)) {
+      return 3;
+    }
+  }
+  return -1;
+}
+
+constexpr uint32_t DofResolveWidth(uint32_t address, uint32_t color_info, uint32_t pitch,
+                                   uint32_t format, uint32_t width, uint32_t height) {
+  // Run 065 writes a 262x150 viewport and resolves a 264x152 copy rectangle.
+  // The two padded columns must stay outside the normalized texture extent.
+  if (address == kDofResolveAddress && (color_info & 0x000F0FFF) == 0x000505A0 && pitch == 320 &&
+      format == uint32_t(ResolveFormat::k_16_16_16_16_FLOAT) && width == kDofPaddedWidth &&
+      height == kDofFetchHeight) {
+    return kDofFetchWidth;
+  }
+  return width;
+}
+
+constexpr bool IsDofResolveFetch(uint64_t ps, uint32_t slot, uint32_t address_format,
+                                 uint32_t size, uint32_t dimension) {
+  namespace xe = rex::graphics::xenos;
+  return ps == kDofCompositeShader && slot == kDofResolveSlot &&
+         (address_format & 0x1FFFF000) == kDofResolveAddress &&
+         (address_format & 0x3F) == uint32_t(xe::TextureFormat::k_16_16_16_16_EXPAND) &&
+         (size & 0x1FFF) + 1 == kDofFetchWidth && ((size >> 13) & 0x1FFF) + 1 == kDofFetchHeight &&
+         ((dimension >> 9) & 3) == uint32_t(xe::DataDimension::k2DOrStacked);
+}
+
+constexpr bool IsSceneVelocityPass(uint64_t ps, uint32_t pitch, uint32_t color_info,
+                                   uint32_t surface_info, uint32_t depth_info, uint32_t color_mask,
+                                   uint32_t depth_control) {
+  // Each shader writes previous projected positions to tile 2D0. The lift and later
+  // campaign shots can change the first mesh or draw only the alpha-tested variant.
+  const bool velocity = ps == 0x0B4BE9C955C2FA9Dull || ps == 0xB9AFA5EEEEAC443Eull ||
+                        ps == 0xFED2776330F2D159ull;
+  return velocity &&
+         pitch == 1040 && color_info == 0x000402D0 && ((surface_info >> 16) & 3) == 0 &&
+         depth_info == 0x00010000 && color_mask == 0xF && depth_control == 0x00700762;
+}
+
+inline constexpr uint32_t kPendingOcclusion = std::byteswap(0xFFFFFEEDu);
+
+constexpr bool IsOcclusionQueryPair(uint32_t begin, uint32_t end) {
+  // D3D for this XEX places the BEGIN result after the END result (sub_824A4B50).
+  return begin != UINT32_MAX && (begin == end || (begin > end && begin - end == 32));
+}
+
+constexpr bool IsOcclusionPending(const rex::graphics::xenos::xe_gpu_depth_sample_counts& samples) {
+  return samples.ZPass_A == kPendingOcclusion || samples.ZPass_B == kPendingOcclusion ||
+         samples.ZFail_A == kPendingOcclusion || samples.ZFail_B == kPendingOcclusion;
+}
+
 constexpr bool IsSceneReverseDepth(uint32_t base, uint32_t format, uint32_t pitch) {
   using rex::graphics::xenos::DepthRenderTargetFormat;
   return base == 0 && format == uint32_t(DepthRenderTargetFormat::kD24FS8) && pitch == 1040;
@@ -190,6 +273,16 @@ constexpr ResolveStorage ColorResolveFormat(ResolveFormat format) {
     default:
       return {DkImageFormat_None, 0};
   }
+}
+
+constexpr bool IsPostHdrSceneDepthConsumer(uint64_t color, uint64_t depth, uint32_t depth_control) {
+  // The menu (run 057 pass 311) and campaign (run 058 frame 2536 pass 74) both use
+  // the 1x depth backing at tile zero after the 2x HDR pass.
+  constexpr uint64_t kSceneDepthKey = (uint64_t(1) << 62) | (uint64_t(1) << 16) | 1040;
+  const auto format = CanonicalTarget(RenderFormat((color >> 16) & 0xF));
+  return depth == kSceneDepthKey && (depth_control & 2) &&
+         ((color >> 24) & 0xFFF) == 0x2D0 && (color & 0xFFFF) == 1040 &&
+         format == RenderFormat::k_2_10_10_10_FLOAT;
 }
 
 inline std::array<float, 4> DecodeClearColor(RenderFormat format, uint64_t bits) {

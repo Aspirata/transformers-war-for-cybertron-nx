@@ -217,8 +217,9 @@ def build(args):
             config_root = ROOT / "recomp"
             if args.target == "switch":
                 config_root /= "switch"
-                for filename in ("main.cpp", "graphics.cpp", "graphics.h", "deko-color.h",
-                                 "frame-capture.h", "frame-probe.h", "rectangle.geom"):
+                for filename in ("main.cpp", "graphics.cpp", "graphics.h", "shader-library.h",
+                                 "offline-dksh.h", "deko-color.h", "frame-capture.h",
+                                 "frame-probe.h", "feed-trace.h", "audio-repeat.h", "rectangle.geom"):
                     shutil.copyfile(config_root / filename, project / "src" / filename)
                 shutil.copyfile(config_root / "deko-color.cmake", project / "deko-color.cmake")
             shutil.copyfile(config_root / "CMakeLists.txt", project / "CMakeLists.txt")

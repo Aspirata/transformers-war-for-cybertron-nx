@@ -32,6 +32,23 @@ MANUAL_FETCH = re.compile(
 R0_X_WRITE = re.compile(r"(?m)^[ \t]*r0(?:\.[yzw]*x[xyzw]*)?\s*[+*/-]?=(?!=)")
 PIXEL_SAMPLE = re.compile(r"\btfetch(?:2D|3D|Cube)\w*\(g_S(\d+)_Texture(?:2D|3D|Cube)DescriptorIndex,")
 
+MANUAL_FETCH_ADDRESS = """    uint direccion = uint(max(redondeado ? round(indiceReal) : floor(indiceReal), 0.0)) * d.z + d.y;
+    uint b = d.x & 0xFF;"""
+BOUNDED_FETCH_ADDRESS = """    float index = max(redondeado ? round(indiceReal) : floor(indiceReal), 0.0);
+    uint b = d.x & 0xFF;
+    uint bytes;
+    [branch] if (b == 0) g_VerticesB0.GetDimensions(bytes);
+    else [branch] if (b == 1) g_VerticesB1.GetDimensions(bytes);
+    else [branch] if (b == 2) g_VerticesB2.GetDimensions(bytes);
+    else g_VerticesB3.GetDimensions(bytes);
+    // The upload includes 12 padding bytes for the Load4 at the final dword.
+    if (bytes < 16 || d.y > bytes - 16 ||
+        (d.z != 0 && !(index * float(d.z) + float(d.y) <= float(bytes - 16))))
+        return float4(0.0, 0.0, 0.0, 1.0);
+    uint direccion = d.y + ((d.z != 0) ? uint(index) * d.z : 0u);
+    if (direccion > bytes - 16)
+        return float4(0.0, 0.0, 0.0, 1.0);"""
+
 TEXTURE_GAMMA = """#define WfcGammaMask(SLOT) ((DS_COMPARTIDA_UINT(496 + 4 * ((SLOT) / 8)) >> (4 * ((SLOT) % 8))) & 15u)
 float4 wfcDecodeTextureGamma(float4 sampleValue, uint mask)
 {
@@ -128,13 +145,13 @@ def translator_microcode(code, clauses):
     return code
 
 
-def make_container(pixel, code):
+def make_container(pixel, code, original_elements=None):
     slots = list(struct.iter_unpack(">III", code))
     clauses = list(control_flow(slots))
     elements = []
     outputs = 0
     for slot, fetch, (word, _, _) in instruction_slots(slots, clauses):
-        if not pixel and fetch and word & 31 == 0 and word & (1 << 19):
+        if original_elements is None and not pixel and fetch and word & 31 == 0 and word & (1 << 19):
             if len(elements) == len(VERTEX_SEMANTICS):
                 raise ValueError("Shader exceeds the renderer's 16 vertex attributes.")
             usage, index, _, _ = VERTEX_SEMANTICS[len(elements)]
@@ -145,6 +162,9 @@ def make_container(pixel, code):
                 outputs |= 1 << destination
             elif destination == 61:
                 outputs |= 16
+
+    if original_elements is not None:
+        elements = original_elements
 
     # A raw capture lacks the D3D declarations. Link by Xenos export/GPR ordinal.
     # Position generation is left disabled until the draw's SQ state is captured.
@@ -177,14 +197,14 @@ def shader_kills(spirv):
     return kills
 
 
-def fix_self_fetches(text):
+def fix_self_fetches(text, allow_manual=False, keep_original=False):
     # The external translator sees the current fetch's r0 destination as a prior
     # write. Only substitute fetches whose r0.x still holds the vertex index.
     main = text.index("void main(")
     body = text.index("\n{", main)
     matches = list(MANUAL_FETCH.finditer(text, body))
     for match in reversed(matches):
-        if R0_X_WRITE.search(text, body, match.start()):
+        if keep_original or R0_X_WRITE.search(text, body, match.start()):
             continue
         usage, index, location, name = VERTEX_SEMANTICS[int(match[2])]
         attribute = f"i{name}{index}"
@@ -193,7 +213,7 @@ def fix_self_fetches(text):
         fetch = f"remapInput(float4({attribute}), g_InputRemap({location}))"
         start, end = match.span(1)
         text = text[:start] + fetch + text[end:]
-    if "dsVfetch(" in text[text.index("void main("):]:
+    if not allow_manual and "dsVfetch(" in text[text.index("void main("):]:
         raise ValueError("Computed vertex fetch is unsupported by the pinned renderer.")
     return text.replace("[[vk::constant_id(1)]] const uint g_ManualesR0", "const uint g_ManualesR0")
 
@@ -219,21 +239,24 @@ def decode_pixel_texture_gamma(text):
                         "struct NfsmwBloqueCompartidas { float4 v[32]; };")
 
 
-def translate(args, work):
+def translate(args, work, disc_programs=None):
     containers = work / "containers"
     hlsl = work / "hlsl"
     containers.mkdir()
     hlsl.mkdir()
     records = {}
     programs = {}
-    for capture in (args.capture, *args.extra_capture):
+    for capture in (() if disc_programs is not None else (args.capture, *args.extra_capture)):
         for pixel, key, code in capture_records(capture):
             if programs.setdefault((pixel, key), code) != code:
                 raise ValueError(f"Conflicting microcode for shader {key:016x}.")
+    if disc_programs is not None:
+        programs = {key: value[0] for key, value in disc_programs.items()}
     for (pixel, key), code in programs.items():
         name = f"{'ps' if pixel else 'vs'}_{key:016x}"
         try:
-            container, elements, outputs = make_container(pixel, code)
+            original = disc_programs[pixel, key][1] if disc_programs is not None else None
+            container, elements, outputs = make_container(pixel, code, original)
         except (ValueError, struct.error) as error:
             print(f"{name}: {error}", file=sys.stderr)
             continue
@@ -261,7 +284,25 @@ def translate(args, work):
             text = decode_pixel_texture_gamma(text)
         else:
             try:
-                text = fix_self_fetches(text)
+                large = len(elements) > len(VERTEX_SEMANTICS)
+                text = fix_self_fetches(text, allow_manual=disc_programs is not None, keep_original=large)
+                if disc_programs is not None:
+                    body = text[text.index("void main("):]
+                    manual = {int(i) for i in re.findall(r"\bdsVfetch\((\d+),", body)}
+                    if any(i >= len(elements) for i in manual) or len(elements) > 32:
+                        raise ValueError("Vertex fetch ordinal exceeds the descriptor table.")
+                    if large and manual != set(range(len(elements))):
+                        raise ValueError("Large vertex declaration requires manual reads for every element.")
+                    if manual:
+                        text, count = re.subn(r"(struct DsBloqueLecturas \{ uint4 v\[)\d+(\]; \};)",
+                                              r"\g<1>32\2", text)
+                        if count != 1:
+                            raise ValueError("Could not size the manual vertex fetch descriptor table.")
+                        if text.count(MANUAL_FETCH_ADDRESS) != 1:
+                            raise ValueError("Could not find the manual vertex address calculation.")
+                        text = text.replace(MANUAL_FETCH_ADDRESS, BOUNDED_FETCH_ADDRESS)
+                    elements = [(slot, usage | (0x80 if i in manual else 0), index)
+                                for i, (slot, usage, index) in enumerate(elements)]
             except ValueError as error:
                 print(f"{name}: {error}", file=sys.stderr)
                 continue
@@ -297,7 +338,9 @@ def translate(args, work):
         pack += code
         pack += spirv
         stages[pixel] += 1
-    if not all(stages) or len(pack) > PACK_LIMIT:
+    if disc_programs is not None and sum(stages) != len(disc_programs):
+        raise ValueError(f"Translated {sum(stages)} of {len(disc_programs)} disc programs.")
+    if disc_programs is None and (not all(stages) or len(pack) > PACK_LIMIT):
         raise ValueError(f"Invalid shader pack size or stage coverage: {stages}, {len(pack)} bytes.")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(pack)

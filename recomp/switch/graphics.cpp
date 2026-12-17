@@ -1,12 +1,17 @@
 #include "graphics.h"
+#include "deko-color.h"
+#include "shader-library.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <numeric>
 #include <set>
 #include <span>
 #include <tuple>
@@ -16,11 +21,17 @@
 #include <rex/filesystem.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/flags.h>
 #include <rex/logging.h>
+#include <rex/memory/utils.h>
+#include <rex/memory/ring_buffer.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
 #include <rex/types.h>
 #include <rex/ui/deko3d/presentador.h>
 #include <rex/x360/decodificador.h>
 #include <rex/x360/deko/destinos.h>
+#include <rex/x360/deko/render.h>
 #include <rex/x360/peticion.h>
 #include <rex/x360/shader_entry.h>
 #include <xxhash.h>
@@ -31,90 +42,29 @@ namespace gpu = rex::graphics;
 
 using ShaderKey = std::pair<bool, uint64_t>;
 
-struct PackedShader {
-  rex::x360::EntradaShader entry;
-  std::vector<uint32_t> spirv;
-};
+std::mutex registered_vertices_mutex;
+std::map<uint32_t, uint64_t> registered_vertices;
 
-using ShaderPack = std::map<ShaderKey, PackedShader>;
+uint64_t RegisteredVertex(uint32_t address) {
+  const std::lock_guard lock(registered_vertices_mutex);
+  const auto it = registered_vertices.find(address & 0x1FFFFFFF);
+  return it == registered_vertices.end() ? 0 : it->second;
+}
 
-// The shader pack uses little-endian fields and SPIR-V, with big-endian Xenos microcode.
-ShaderPack ReadShaderPack(const std::filesystem::path& path) {
-  static_assert(std::endian::native == std::endian::little);
-  constexpr std::array<char, 8> signature{'W', 'F', 'C', 'S', 1, 0, 0, 0};
-  constexpr uint64_t pack_limit = 32 * 1024 * 1024;
-  std::ifstream file(path, std::ios::binary | std::ios::ate);
-  const auto length = file.tellg();
-  if (length < std::streamoff(signature.size()) || length > std::streamoff(pack_limit)) {
-    return {};
+bool ReadableGuestRange(rex::memory::Memory& memory, uint32_t address, uint32_t size) {
+  const uint64_t end = uint64_t(address) + size;
+  if (!address || !size || end > (1ull << 32)) {
+    return false;
   }
-  uint64_t remaining = static_cast<uint64_t>(length);
-  file.seekg(0);
-  const auto read = [&](auto buffer) {
-    const auto size = buffer.size_bytes();
-    if (size > remaining || !file.read(reinterpret_cast<char*>(buffer.data()), size)) {
+  for (uint64_t page = address; page < end; page = (page + 0x1000) & ~0xFFFull) {
+    const uint32_t guest = static_cast<uint32_t>(page);
+    auto* heap = memory.LookupHeap(guest);
+    uint32_t protection = 0;
+    if (!heap || !heap->QueryProtect(guest, &protection) || !(protection & rex::memory::kMemoryProtectRead)) {
       return false;
     }
-    remaining -= size;
-    return true;
-  };
-  std::array<char, signature.size()> header{};
-  if (!read(std::span(header)) || header != signature) {
-    return {};
   }
-
-  ShaderPack pack;
-  while (remaining) {
-    std::array<uint32_t, 7> metadata{};
-    std::array<uint64_t, 1> hash{};
-    if (!read(std::span(metadata)) || !read(std::span(hash))) {
-      return {};
-    }
-    const auto [pixel, xenos_dwords, spirv_dwords, elements, samplers, outputs, kills] = metadata;
-    if (pixel > 1 || !xenos_dwords || xenos_dwords > 0xFFFF || xenos_dwords % 3 ||
-        spirv_dwords < 5 || (uint64_t(xenos_dwords) + spirv_dwords + elements + samplers) * 4 > remaining ||
-        elements > 16 || samplers > 16 || outputs > 31 || (pixel && elements)) {
-      return {};
-    }
-    const auto [iterator, added] = pack.try_emplace({pixel != 0, hash[0]});
-    if (!added) {
-      return {};
-    }
-    auto& shader = iterator->second;
-    auto& entry = shader.entry;
-    entry.vertices = !pixel;
-    entry.numero = static_cast<uint32_t>(pack.size());
-    entry.huella = hash[0];
-    entry.salidas = outputs;
-    entry.kills = kills;
-    entry.descarta = kills > 1;
-    for (uint32_t i = 0; i < elements; ++i) {
-      std::array<uint32_t, 1> element{};
-      if (!read(std::span(element)) || (element[0] & 0xFFFF) >= xenos_dwords / 3) {
-        return {};
-      }
-      entry.elementos.push_back({uint16_t(element[0]), uint8_t(element[0] >> 16), uint8_t(element[0] >> 24)});
-    }
-    for (uint32_t i = 0; i < samplers; ++i) {
-      std::array<uint16_t, 2> sampler{};
-      if (!read(std::span(sampler)) || sampler[0] >= 16 || sampler[1] < 12 || sampler[1] > 14) {
-        return {};
-      }
-      entry.samplers.push_back({sampler[0], sampler[1], false});
-    }
-    entry.microcodigo.resize(xenos_dwords);
-    shader.spirv.resize(spirv_dwords);
-    const std::span microcode(entry.microcodigo);
-    if (!read(microcode) || XXH3_64bits(microcode.data(), microcode.size_bytes()) != hash[0] ||
-        !read(std::span(shader.spirv)) || shader.spirv[0] != 0x07230203) {
-      return {};
-    }
-    for (auto& word : microcode) {
-      word = rex::byte_swap(word);
-    }
-    entry.spirv = shader.spirv;
-  }
-  return pack;
+  return true;
 }
 
 class SwitchCommandProcessor final : public gpu::CommandProcessor {
@@ -132,12 +82,14 @@ class SwitchCommandProcessor final : public gpu::CommandProcessor {
     }
 
     const auto folder = rex::filesystem::GetExecutableFolder();
-    shaders_ = ReadShaderPack(folder / "wfc-shaders.bin");
-    if (shaders_.empty()) {
-      REXLOG_WARN("WFC: shader pack is missing or invalid");
-    } else {
-      REXLOG_INFO("WFC: loaded {} translated shaders", shaders_.size());
+    if (!capture_shaders_.Open(folder / "wfc-shaders.bin", wfc::ShaderLibrary::Kind::Capture)) {
+      REXLOG_WARN("WFC: capture shader pack is missing or invalid");
     }
+    if (!disc_shaders_.Open(folder / "wfc-shaders-disc.bin", wfc::ShaderLibrary::Kind::Disc)) {
+      REXLOG_WARN("WFC: disc shader library is missing or invalid");
+    }
+    REXLOG_INFO("WFC: indexed {} capture shaders and {} disc shaders",
+                capture_shaders_.size(), disc_shaders_.size());
     const auto path = folder / "logs" /
                       ("wfc-shaders-" + std::to_string(WFC_BUILD_ATTEMPT) + ".xsh");
     shader_capture_.open(path, std::ios::binary | std::ios::trunc);
@@ -209,11 +161,94 @@ class SwitchCommandProcessor final : public gpu::CommandProcessor {
       first_present_ = true;
       REXLOG_INFO("WFC: deko3d presented a guest front buffer");
     }
-    if (++frames_ % 120 == 0 && missing_shader_draws_) {
-      REXLOG_INFO("WFC: {} draws skipped for untranslated shaders in the last 120 frames", missing_shader_draws_);
-      missing_shader_draws_ = 0;
+    ++frames_;
+    if (presented) {
+      RecordFrameTime();
+    }
+    if (frames_ % 120 == 0) {
+      auto& render = static_cast<rex::x360::RenderDk&>(*renderer_);
+      render.WfcPollOcclusion(false);
+      const auto results = render.WfcOcclusionResults();
+      const auto measured = results[0] - occlusion_reported_[0];
+      const auto hidden = results[1] - occlusion_reported_[1];
+      if (occlusion_events_ || measured) {
+        REXLOG_INFO("WFC: ZPD through swap {}: {} events, {} measured, {} hidden, {} fallback, last {} samples, "
+                    "{} CPU cache ranges",
+                    frames_, occlusion_events_, measured, hidden, occlusion_fallbacks_, results[2],
+                    results[3] - occlusion_reported_[3]);
+      }
+      occlusion_reported_ = results;
+      occlusion_events_ = occlusion_fallbacks_ = 0;
+      if (missing_shader_draws_) {
+        REXLOG_INFO("WFC: {} draws skipped for untranslated shaders in the last 120 frames", missing_shader_draws_);
+        missing_shader_draws_ = 0;
+      }
+      if (reported_capture_loads_ != capture_shaders_.loaded() || reported_disc_loads_ != disc_shaders_.loaded()) {
+        reported_capture_loads_ = capture_shaders_.loaded();
+        reported_disc_loads_ = disc_shaders_.loaded();
+        REXLOG_INFO("WFC: shader payloads read: {} capture, {} disc, {} matched vertex variants",
+                    reported_capture_loads_, reported_disc_loads_, matched_vertex_variants_);
+      }
     }
   }
+
+  void RecordFrameTime() {
+    const auto now = std::chrono::steady_clock::now();
+    const auto previous = std::exchange(last_presented_, now);
+    if (previous == std::chrono::steady_clock::time_point{}) {
+      return;
+    }
+    frame_times_ms_[frame_times_count_++] = std::chrono::duration<double, std::milli>(now - previous).count();
+    if (frame_times_count_ != frame_times_ms_.size()) {
+      return;
+    }
+    frame_times_count_ = 0;
+    const auto total_ms = std::accumulate(frame_times_ms_.begin(), frame_times_ms_.end(), 0.0);
+    std::ranges::sort(frame_times_ms_);
+    constexpr size_t count = kFrameTimeSamples;
+    const auto late = std::ranges::upper_bound(frame_times_ms_, 100.0);
+    REXLOG_INFO("WFC: presentation through swap {}: {} frame intervals, {:.2f} FPS, p50 {:.2f} ms, "
+                "p95 {:.2f} ms, p99 {:.2f} ms, max {:.2f} ms, {} over 100 ms",
+                frames_, count, count * 1000.0 / total_ms, frame_times_ms_[count / 2 - 1],
+                frame_times_ms_[(count * 95 + 99) / 100 - 1], frame_times_ms_[(count * 99 + 99) / 100 - 1],
+                frame_times_ms_.back(), frame_times_ms_.end() - late);
+  }
+
+  bool ExecutePacketType3_EVENT_WRITE_ZPD(rex::memory::RingBuffer* reader, uint32_t packet,
+                                         uint32_t count) override {
+    ++occlusion_events_;
+    if (!renderer_ || !REXCVAR_GET(occlusion_query_enable) || count != 1) {
+      return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+    }
+    const uint32_t address = register_file_->values[gpu::XE_GPU_REG_RB_SAMPLE_COUNT_ADDR] & 0x1FFFFFFF;
+    if (!address || (address & 31)) {
+      return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+    }
+    const auto* samples = memory_->TranslatePhysical<const gpu::xenos::xe_gpu_depth_sample_counts*>(address);
+    auto& render = static_cast<rex::x360::RenderDk&>(*renderer_);
+    if (wfc::deko::IsOcclusionPending(*samples)) {
+      if (render.WfcEndOcclusion(address)) {
+        WriteRegister(gpu::XE_GPU_REG_VGT_EVENT_INITIATOR, reader->ReadAndSwap<uint32_t>() & 0x3F);
+        return true;
+      }
+      ++occlusion_fallbacks_;
+      return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+    }
+    const bool handled = CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+    if (handled) {
+      render.WfcBeginOcclusion(address);
+    }
+    return handled;
+  }
+
+  void PollOcclusion(bool submit) {
+    if (renderer_) {
+      static_cast<rex::x360::RenderDk&>(*renderer_).WfcPollOcclusion(submit);
+    }
+  }
+
+  void PrepareForWait() override { PollOcclusion(true); }
+  void OnPrimaryBufferEnd() override { PollOcclusion(false); }
 
   bool IssueCopy() override {
     if (!renderer_) {
@@ -280,9 +315,9 @@ class SwitchCommandProcessor final : public gpu::CommandProcessor {
         .registros = register_file_->values,
         .vs = vertex_,
         .ps = pixel_,
-        // The pack is keyed by exact patched microcode, so this is also the live fetch layout.
-        .vs_microcodigo = vertex_->microcodigo,
-        .generacion_vs = vertex_->numero,
+        .vs_microcodigo = live_vertex_code_.empty() ? std::span<const uint32_t>(vertex_->microcodigo)
+                                                   : std::span<const uint32_t>(live_vertex_code_),
+        .generacion_vs = vertex_key_,
         .generacion_constantes_vs = generation,
         .generacion_constantes_ps = generation,
         .generacion_fetch = generation,
@@ -303,21 +338,32 @@ class SwitchCommandProcessor final : public gpu::CommandProcessor {
     return true;
   }
 
-  gpu::Shader* LoadShader(gpu::xenos::ShaderType type, uint32_t, const uint32_t* code,
+  gpu::Shader* LoadShader(gpu::xenos::ShaderType type, uint32_t address, const uint32_t* code,
                           uint32_t dwords) override {
     const bool pixel = type == gpu::xenos::ShaderType::kPixel;
     auto*& active = pixel ? pixel_ : vertex_;
     auto& active_key = pixel ? pixel_key_ : vertex_key_;
     active = nullptr;
     active_key = 0;
+    if (!pixel) {
+      live_vertex_code_.clear();
+    }
     if (!dwords || dwords > 0xFFFF) {
       return nullptr;
     }
     const size_t byte_size = size_t(dwords) * sizeof(*code);
     const ShaderKey key{pixel, XXH3_64bits(code, byte_size)};
     active_key = key.second;
-    if (const auto it = shaders_.find(key); it != shaders_.end()) {
-      active = &it->second.entry;
+    const std::span<const uint32_t> live_code(code, dwords);
+    active = capture_shaders_.Find(pixel, key.second, live_code);
+    if (!active) {
+      active = disc_shaders_.Find(pixel, key.second, live_code, pixel ? 0 : RegisteredVertex(address));
+    }
+    const bool vertex_alias = !pixel && active && active->huella != key.second;
+    if (vertex_alias) {
+      live_vertex_code_.resize(dwords);
+      std::transform(live_code.begin(), live_code.end(), live_vertex_code_.begin(),
+                     [](uint32_t word) { return std::byteswap(word); });
     }
 
     constexpr size_t capture_limit = 8 * 1024 * 1024;
@@ -326,6 +372,10 @@ class SwitchCommandProcessor final : public gpu::CommandProcessor {
       return nullptr;
     }
     if (captured_.insert(key).second) {
+      if (vertex_alias) {
+        ++matched_vertex_variants_;
+        REXLOG_DEBUG("WFC: matched live VS {:016x} to disc VS {:016x}", key.second, active->huella);
+      }
       if (!active) {
         REXLOG_DEBUG("WFC: captured untranslated {} {:016x}", pixel ? "PS" : "VS", key.second);
       }
@@ -340,7 +390,9 @@ class SwitchCommandProcessor final : public gpu::CommandProcessor {
   }
 
   std::unique_ptr<rex::x360::DestinosNativos> renderer_;
-  ShaderPack shaders_;
+  wfc::ShaderLibrary capture_shaders_;
+  wfc::ShaderLibrary disc_shaders_;
+  std::vector<uint32_t> live_vertex_code_;
   const rex::x360::EntradaShader* vertex_ = nullptr;
   const rex::x360::EntradaShader* pixel_ = nullptr;
   std::ofstream shader_capture_;
@@ -350,11 +402,21 @@ class SwitchCommandProcessor final : public gpu::CommandProcessor {
   std::set<std::pair<uint64_t, uint64_t>> reported_point_draws_;
   std::set<std::tuple<uint64_t, uint64_t, gpu::xenos::MsaaSamples>> reported_scene_bins_;
   size_t capture_bytes_ = 0;
+  size_t reported_capture_loads_ = 0;
+  size_t reported_disc_loads_ = 0;
+  size_t matched_vertex_variants_ = 0;
   uint64_t draw_generation_ = 0;
   uint64_t vertex_key_ = 0;
   uint64_t pixel_key_ = 0;
   uint64_t frames_ = 0;
+  static constexpr size_t kFrameTimeSamples = 120;
+  std::chrono::steady_clock::time_point last_presented_{};
+  std::array<double, kFrameTimeSamples> frame_times_ms_{};
+  size_t frame_times_count_ = 0;
   uint64_t missing_shader_draws_ = 0;
+  uint32_t occlusion_events_ = 0;
+  uint32_t occlusion_fallbacks_ = 0;
+  std::array<uint64_t, 4> occlusion_reported_{};
   bool display_gamma_dirty_ = false;
   bool display_gamma_active_ = false;
   bool first_swap_ = false;
@@ -379,6 +441,48 @@ class SwitchGraphicsSystem final : public gpu::GraphicsSystem {
 };
 
 }  // namespace
+
+void RegisterSwitchVertexShader(uint32_t object, uint32_t physical_copy) {
+  // The 9328 WFC XEX copies the virtual part to object + 0x368 and passes
+  // the newly allocated physical part in r4. PM4 uses its physical address.
+  auto* kernel = REX_KERNEL_STATE();
+  if (!kernel || !object || object > UINT32_MAX - 0x368 || !physical_copy) {
+    return;
+  }
+  auto& memory = *kernel->memory();
+  const uint32_t container = object + 0x368;
+  if (!ReadableGuestRange(memory, container, 36)) {
+    return;
+  }
+  const auto field = [&memory](uint32_t address) {
+    return rex::memory::load_and_swap<uint32_t>(memory.TranslateVirtual(address));
+  };
+  if (field(container) != 0x102A1101) {
+    return;
+  }
+  const uint32_t virtual_bytes = field(container + 4);
+  const uint32_t physical_bytes = field(container + 8);
+  const uint32_t header = field(container + 24);
+  if (header < 36 || uint64_t(header) + 8 > virtual_bytes ||
+      uint64_t(container) + header + 8 > (1ull << 32) ||
+      !ReadableGuestRange(memory, container + header, 8)) {
+    return;
+  }
+  const uint32_t offset = field(container + header);
+  const uint32_t size = field(container + header + 4);
+  if (!size || size > 0xFFFF * 4 || size % 12 || offset % 4 ||
+      uint64_t(offset) + size > physical_bytes || physical_copy > UINT32_MAX - offset) {
+    return;
+  }
+  const uint32_t address = physical_copy + offset;
+  const uint32_t gpu_address = memory.GetPhysicalAddress(address);
+  if (gpu_address == UINT32_MAX || !ReadableGuestRange(memory, address, size)) {
+    return;
+  }
+  const uint64_t key = XXH3_64bits(memory.TranslateVirtual(address), size);
+  const std::lock_guard lock(registered_vertices_mutex);
+  registered_vertices[gpu_address & 0x1FFFFFFF] = key;
+}
 
 std::unique_ptr<rex::system::IGraphicsSystem> CreateSwitchGraphicsSystem() {
   return std::make_unique<SwitchGraphicsSystem>();
