@@ -29,6 +29,7 @@ Captured during hardware testing of build-60 (local attempt 64, run 044):
 
 ## Development documentation
 
+- **[Porting an Xbox 360 UE3 game to Switch](docs/ue3-porting-lessons.md)** walks through a real shader container, compares disc programs with live captures and explains how we tracked rendering, streaming and audio defects. It includes a Python check you can run on your own shader packs.
 - [Final build record](docs/builds.md#build-101---wake-the-audio-mixer-and-render-callback-on-data-events) covers the exact toolchain, audio changes and hardware checks.
 - [Build history](docs/builds.md) records the working builds, rejected changes and remaining issues.
 - [Shader inventory](docs/shader-inventory-research.md) and [UE3 port comparisons](docs/vibeporter-port-research.md) document findings for developers continuing the work.

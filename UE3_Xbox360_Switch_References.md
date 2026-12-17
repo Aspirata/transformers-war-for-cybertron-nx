@@ -1,5 +1,7 @@
 # Xbox 360 UE3 porting references for Nintendo Switch
 
+The [WFC porting guide](docs/ue3-porting-lessons.md) follows these references through build-101, with a worked shader extraction, hardware checks and lessons for other UE3 ports.
+
 English edition of the GPT-6.1 Terra research from 17 November 2026. Use these findings to choose what to inspect and how to test it. The [reference index](reference-docs/README.md) links to local snapshots, original repositories, and license notices.
 
 ## War for Cybertron discs and packages

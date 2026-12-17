@@ -1,5 +1,7 @@
 # WFC shader inventory research
 
+For the final implementation, start with [the UE3 porting guide](ue3-porting-lessons.md#prove-the-scanner-on-one-program) and its [capture comparison](ue3-porting-lessons.md#measure-coverage-on-the-device). This page preserves the investigations as they stood on each date. The corrected scan supersedes the first November 21 estimate.
+
 ## 27 November 2026: verified extraction and offline DKSH compilation
 
 The Xbox 360 disc with XEX SHA-256
